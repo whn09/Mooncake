@@ -71,8 +71,8 @@ class DistributedStorageBackend : public StorageBackendInterface {
         return storage_mode_ == DistributedStorageMode::kObjectStorage;
     }
 
-    bool UsesKvcs() const {
-        return UsesObjectStorage() && distributed_config_.UsesKvcs();
+    bool UsesKvStore() const {
+        return UsesObjectStorage() && distributed_config_.UsesKvStore();
     }
 
     // True when reads go through a filesystem adapter that can read straight

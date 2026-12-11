@@ -190,7 +190,7 @@ class MasterServiceTestPeer {
     }
 
     static bool UsesKvcs(const MasterService& service) {
-        return service.use_kvcs_;
+        return service.use_kv_store_;
     }
 
     static auto& EnableOplog(MasterService& service) {

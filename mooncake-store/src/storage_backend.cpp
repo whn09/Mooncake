@@ -65,6 +65,7 @@ std::string ErrnoSuffix(int err) {
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#include "storage/distributed/valkey/valkey_object_storage_adapter.h"
 #ifdef HAVE_OSS_ADAPTER
 #include "storage/distributed/oss_adapter.h"
 #endif
@@ -7214,6 +7215,9 @@ CreateStorageBackend(const FileStorageConfig& config) {
                 object_storage_adapter =
                     std::make_unique<KvcsObjectStorageAdapter>(
                         distributed_config.object_storage_config_path);
+            } else if (distributed_config.UsesValkey()) {
+                object_storage_adapter =
+                    std::make_unique<ValkeyObjectStorageAdapter>();
             } else {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }

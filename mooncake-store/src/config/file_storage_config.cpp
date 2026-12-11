@@ -239,12 +239,12 @@ bool FileStorageConfig::Validate() const {
     // storage_filepath may be a comma-separated multi-disk list. ValidatePath
     // stats a single path and would reject the raw list string (stat of
     // "/d0,/d1" is ENOENT), so validate each root on its own. Distributed
-    // storage on kvcs resolves its paths through the distributed backend, so
-    // keep skipping the local-directory checks there.
-    const bool uses_kvcs =
+    // storage on a key-value store has no local paths, so keep skipping the
+    // local-directory checks there.
+    const bool uses_kv_store =
         storage_backend_type == StorageBackendType::kDistributed &&
-        DistributedStorageConfig::FromEnvironment().UsesKvcs();
-    if (!uses_kvcs) {
+        DistributedStorageConfig::FromEnvironment().UsesKvStore();
+    if (!uses_kv_store) {
         if (TrimAsciiWhitespace(storage_filepath).empty()) {
             LOG(ERROR) << "FileStorageConfig: storage_filepath must not be "
                           "empty";

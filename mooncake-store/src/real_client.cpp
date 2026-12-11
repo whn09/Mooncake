@@ -1637,10 +1637,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
     const auto distributed_config = DistributedStorageConfig::FromEnvironment();
-    const bool enable_kvcs = distributed_config.UsesKvcs();
-    if (enable_ssd_offload || enable_kvcs) {
+    const bool enable_kv_store = distributed_config.UsesKvStore();
+    if (enable_ssd_offload || enable_kv_store) {
         auto file_storage_config = FileStorageConfig::FromEnvironment();
-        if (enable_kvcs) {
+        if (enable_kv_store) {
             file_storage_config.storage_backend_type =
                 StorageBackendType::kDistributed;
         }

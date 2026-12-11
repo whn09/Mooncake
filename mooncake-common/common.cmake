@@ -236,6 +236,11 @@ option(WITH_RUST_EXAMPLE
        "build the Transfer Engine Rust library and sample code" OFF)
 option(WITH_METRICS "enable metrics and metrics reporting thread" ON)
 option(USE_3FS "option for using 3FS storage backend" OFF)
+option(USE_VALKEY
+       "option for using the Valkey (valkey-large-object) storage backend" OFF)
+set(GLIDE_PATH
+    ""
+    CACHE PATH "Valkey GLIDE C API artifacts, required with USE_VALKEY")
 option(USE_EVENT_DRIVEN_COMPLETION
        "option for using event-driven completion (store & transfer engine)" OFF)
 

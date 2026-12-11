@@ -275,6 +275,21 @@ TEST(DistributedStorageConfigValidationTest, KvcsUsesDfsEvictionSettings) {
     EXPECT_FALSE(config.Validate());
 }
 
+TEST(DistributedStorageConfigValidationTest,
+     ValkeyIsKvStoreWithoutDfsEvictionSettings) {
+    DistributedStorageConfig config;
+    config.fs_adapter_type = "valkey-large-object";
+    EXPECT_TRUE(config.UsesObjectStorage());
+    EXPECT_TRUE(config.UsesKvStore());
+    EXPECT_FALSE(config.UsesKvcs());
+    // The module evicts on its own, so DFS eviction settings do not apply.
+    config.eviction_check_interval = std::chrono::seconds(0);
+    EXPECT_TRUE(config.Validate());
+
+    config.single_tenant = false;
+    EXPECT_FALSE(config.Validate());
+}
+
 TEST(DistributedStorageConfigValidationTest, RejectsInvalidBaseSettings) {
     using Mutation =
         std::pair<const char*, std::function<void(DistributedStorageConfig&)>>;

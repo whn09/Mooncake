@@ -55,7 +55,7 @@ void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
     std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
     double high_watermark, double low_watermark) {
     service_.enable_dfs_ = true;
-    service_.use_kvcs_ = true;
+    service_.use_kv_store_ = true;
     service_.dfs_kvcs_capacity_provider_ = std::move(provider);
     service_.dfs_kvcs_eviction_enabled_ = eviction_enabled;
     service_.dfs_kvcs_eviction_high_watermark_ = high_watermark;

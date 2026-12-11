@@ -120,6 +120,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     master_client.cpp
     storage_backend.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
+    storage/distributed/valkey/valkey_object_storage_adapter.cpp
+    storage/distributed/valkey/glide_valkey_driver.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp
@@ -301,6 +303,33 @@ else()
   set(MOONCAKE_S3_ADAPTER_ENABLED
       FALSE
       CACHE INTERNAL "Whether the S3-compatible adapter is built")
+endif()
+
+# Valkey DFS backend over the valkey-large-object module. It drives the module
+# through the Valkey GLIDE C API: GLIDE_PATH holds GLIDE's static library
+# (lib/libglide_ffi.a), its cbindgen header (include/glide_ffi.h) and its
+# connection request schema (proto/connection_request.proto). GLIDE loads
+# libfabric with dlopen, so nothing else is linked for RDMA.
+if(USE_VALKEY)
+  find_package(Protobuf REQUIRED)
+  find_library(
+    GLIDE_FFI_LIB
+    NAMES libglide_ffi.a
+    PATHS ${GLIDE_PATH}/lib
+    NO_DEFAULT_PATH)
+  if(NOT GLIDE_FFI_LIB
+     OR NOT EXISTS ${GLIDE_PATH}/include/glide_ffi.h
+     OR NOT EXISTS ${GLIDE_PATH}/proto/connection_request.proto)
+    message(
+      FATAL_ERROR
+        "USE_VALKEY=ON needs GLIDE_PATH with lib/libglide_ffi.a, "
+        "include/glide_ffi.h and proto/connection_request.proto; "
+        "see storage/distributed/valkey/README.md")
+  endif()
+  protobuf_generate_cpp(GLIDE_PROTO_SRCS GLIDE_PROTO_HDRS
+                        ${GLIDE_PATH}/proto/connection_request.proto)
+  list(APPEND EXTRA_LIBS ${GLIDE_FFI_LIB} protobuf::libprotobuf dl)
+  message(STATUS "Valkey DFS backend: Enabled (GLIDE at ${GLIDE_PATH})")
 endif()
 
 # Find AWS SDK
@@ -672,6 +701,16 @@ target_link_libraries(
 if(BUILD_UNIT_TESTS)
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE MOONCAKE_ENABLE_NVME_KV_TEST_STUB=1)
+endif()
+if(USE_VALKEY)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE MOONCAKE_HAVE_GLIDE=1)
+  target_sources(mooncake_store_client_objects PRIVATE ${GLIDE_PROTO_SRCS})
+  target_include_directories(
+    mooncake_store_client_objects PRIVATE ${GLIDE_PATH}/include
+                                          ${CMAKE_CURRENT_BINARY_DIR})
+  target_link_libraries(mooncake_store_client_objects
+                        PRIVATE protobuf::libprotobuf)
 endif()
 if(TARGET Mooncake::liburing)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_URING)

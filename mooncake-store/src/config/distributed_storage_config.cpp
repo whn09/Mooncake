@@ -61,12 +61,15 @@ const char* ToString(DfsAllocatorType type) {
 }
 
 bool DistributedStorageConfig::Validate() const {
-    if (UsesKvcs()) {
+    if (UsesKvStore()) {
         if (!single_tenant) {
-            LOG(ERROR) << "DistributedStorageConfig: KVCS currently requires "
-                          "single_tenant=true";
+            LOG(ERROR) << "DistributedStorageConfig: " << fs_adapter_type
+                       << " currently requires single_tenant=true";
             return false;
         }
+        // The valkey-large-object module evicts on its own LRU, so Master
+        // runs no capacity eviction for it.
+        if (UsesValkey()) return true;
         if (eviction_check_interval.count() <= 0) {
             LOG(ERROR) << "DistributedStorageConfig: KVCS capacity check "
                           "interval must be positive, seconds="

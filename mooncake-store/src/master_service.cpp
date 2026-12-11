@@ -838,10 +838,11 @@ tl::expected<int, ErrorCode> MasterService::ExpandDfsShards(int shard_count) {
 void MasterService::InitDfsAllocatorFromEnvironment(
     const MasterServiceConfig& config) {
     const auto dfs_config = DistributedStorageConfig::FromEnvironment();
-    // KVCS is an object-storage backend and does not use the filesystem DFS
-    // allocator, but it still enables the distributed-storage path.
-    enable_dfs_ =
-        DfsEnablementConfig::FromEnvironment().enabled || dfs_config.UsesKvcs();
+    // Key-value stores are object-storage backends and do not use the
+    // filesystem DFS allocator, but they still enable the distributed-storage
+    // path.
+    enable_dfs_ = DfsEnablementConfig::FromEnvironment().enabled ||
+                  dfs_config.UsesKvStore();
     if (!enable_dfs_) return;
 
     const bool recovery_enabled = enable_oplog_;
@@ -866,13 +867,22 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         return;
     }
 
+    if (dfs_config.UsesValkey()) {
+        // The valkey-large-object module evicts on its own LRU; a value it
+        // dropped reads as OBJECT_NOT_FOUND and the client reconciles it.
+        use_kv_store_ = true;
+        LOG(INFO) << "Valkey distributed object storage initialized without "
+                     "DFS extent allocator, config={"
+                  << dfs_config.FormatStr() << "}";
+        return;
+    }
     if (dfs_config.UsesKvcs()) {
-        use_kvcs_ = true;
+        use_kv_store_ = true;
         auto target = LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
         if (!target) {
             LOG(ERROR) << "Failed to load KVCS target capacity source";
             enable_dfs_ = false;
-            use_kvcs_ = false;
+            use_kv_store_ = false;
             return;
         }
         auto provider = CreateKvcsCapacityProvider(*target);
@@ -888,7 +898,7 @@ void MasterService::InitDfsAllocatorFromEnvironment(
             LOG(ERROR) << "Failed to create KVCS capacity provider: "
                        << toString(provider.error());
             enable_dfs_ = false;
-            use_kvcs_ = false;
+            use_kv_store_ = false;
             return;
         }
         dfs_kvcs_capacity_provider_ = std::move(*provider);
@@ -3495,7 +3505,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
-                if (!use_kvcs_ || dfs_desc.object_size != standby_meta.size) {
+                if (!use_kv_store_ ||
+                    dfs_desc.object_size != standby_meta.size) {
                     NoteLegacyStandbyRejection(ctx, entry,
                                                "invalid_dfs_descriptor");
                     construction_ok = false;
@@ -3778,7 +3789,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    if (enable_dfs_ && !use_kvcs_) {
+    if (enable_dfs_ && !use_kv_store_) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -4066,7 +4077,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         restore.FindOrCreate(local_disk_desc.client_id)));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
-                    if (!use_kvcs_ ||
+                    if (!use_kv_store_ ||
                         dfs_desc.object_size != standby_meta.size) {
                         LOG(ERROR)
                             << "RestoreFromStandbySnapshot: invalid DFS "
@@ -5044,7 +5055,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
     if (config.dfs_replica_num > 0) {
-        if (use_kvcs_) {
+        if (use_kv_store_) {
             DistributedFSDescriptor descriptor;
             descriptor.object_size = value_length;
             descriptor.aligned_size = value_length;
@@ -5209,8 +5220,9 @@ auto MasterService::PrepareWriteStart(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (config.dfs_replica_num > 0 &&
-        (!enable_dfs_ || (!use_kvcs_ && (!dfs_allocator_ ||
-                                         !dfs_allocator_->IsInitialized())))) {
+        (!enable_dfs_ ||
+         (!use_kv_store_ &&
+          (!dfs_allocator_ || !dfs_allocator_->IsInitialized())))) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
                    << ", error=dfs_service_unavailable";
@@ -6411,7 +6423,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
 
     const bool supports_dfs_condition = replica_type == ReplicaType::DFS &&
                                         expected_replica_id != nullptr &&
-                                        use_kvcs_;
+                                        use_kv_store_;
     if (replica_type != ReplicaType::DISK &&
         replica_type != ReplicaType::LOCAL_DISK && !supports_dfs_condition) {
         LOG(ERROR) << "key=" << key
@@ -6428,7 +6440,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                    r.get_descriptor().get_local_disk_descriptor().client_id ==
                        client_id;
         } else if (replica_type == ReplicaType::DFS) {
-            return use_kvcs_ && expected_replica_id != nullptr &&
+            return use_kv_store_ && expected_replica_id != nullptr &&
                    r.is_dfs_replica() && r.id() == *expected_replica_id;
         }
         return false;

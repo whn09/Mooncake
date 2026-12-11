@@ -26,9 +26,13 @@ struct DistributedStorageConfig {
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
-               fs_adapter_type == "kvcs-lowlevel";
+               UsesKvStore();
     }
     bool UsesKvcs() const { return fs_adapter_type == "kvcs-lowlevel"; }
+    bool UsesValkey() const { return fs_adapter_type == "valkey-large-object"; }
+    // A key-value store that places each object itself, serving as one DFS
+    // replica whose existence, size and identity Master metadata owns.
+    bool UsesKvStore() const { return UsesKvcs() || UsesValkey(); }
 
     bool Validate() const;
     bool ValidateForAllocator() const;

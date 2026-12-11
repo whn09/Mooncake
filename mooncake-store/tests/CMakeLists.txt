@@ -492,6 +492,13 @@ else()
   target_compile_definitions(kvcs_object_storage_adapter_test
                              PRIVATE MOONCAKE_KVCS_TEST_SDK=1)
 endif()
+add_store_test(valkey_object_storage_adapter_test
+               valkey_object_storage_adapter_test.cpp)
+if(USE_VALKEY)
+  target_compile_definitions(valkey_object_storage_adapter_test
+                             PRIVATE MOONCAKE_VALKEY_TEST_GLIDE=1)
+  add_store_test(dfs_valkey_client_test dfs_valkey_client_test.cpp)
+endif()
 add_store_test(mutex_test mutex_test.cpp)
 add_store_test(file_storage_test file_storage_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)
