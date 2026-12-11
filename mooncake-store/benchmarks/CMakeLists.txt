@@ -31,6 +31,14 @@ target_link_libraries(
   storage_backend_bench PRIVATE mooncake_store cachelib_memory_allocator
                                 gflags::gflags glog::glog pthread)
 
+# Mixed GET/SET load through the Mooncake Client on the valkey-large-object DFS
+# backend
+if(USE_VALKEY)
+  add_executable(valkey_dfs_bench valkey_dfs_bench.cpp)
+  target_link_libraries(valkey_dfs_bench PRIVATE mooncake_store gflags::gflags
+                                                 glog::glog pthread)
+endif()
+
 # Add allocation strategy benchmark executable
 # This benchmark tests AllocationStrategy performance with configurable
 # segment counts, allocation sizes, replica counts, and workload patterns
