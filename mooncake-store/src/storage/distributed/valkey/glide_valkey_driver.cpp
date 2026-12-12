@@ -256,6 +256,8 @@ class GlideValkeyDriver final : public ValkeyDriver {
         request.set_cluster_mode_enabled(config_.cluster_mode);
         request.set_request_timeout(config_.request_timeout_ms);
         request.set_connection_timeout(config_.request_timeout_ms);
+        // Names the client in CLIENT LIST and stops GLIDE warning about it.
+        request.set_lib_name("mooncake");
         if (!config_.password.empty()) {
             auto* auth = request.mutable_authentication_info();
             auth->set_password(config_.password);
@@ -294,10 +296,29 @@ class GlideValkeyDriver final : public ValkeyDriver {
         return client;
     }
 
-    // Registers the caller's buffer for this one transfer, so any host
-    // memory works without a staging copy.
+    // Runs one transfer, and runs it once more on another connection when it
+    // failed only because its connection dropped. GET and SET are both
+    // idempotent, and the retry starts only once the server can no longer
+    // reach the buffer.
     tl::expected<size_t, ErrorCode> Transfer(bool write, std::string_view key,
                                              void* buf, size_t len) {
+        bool retry = false;
+        auto status = TransferOnce(write, key, buf, len, retry);
+        if (!retry) return status;
+        LOG(WARNING) << "Valkey: retrying "
+                     << (write ? "BLOB.RDMA_SET" : "BLOB.RDMA_GET")
+                     << " after a dropped connection";
+        return TransferOnce(write, key, buf, len, retry);
+    }
+
+    // Registers the caller's buffer for this one transfer, so any host
+    // memory works without a staging copy. Sets `retry` when the transfer
+    // failed on a dropped connection and the buffer is free again.
+    tl::expected<size_t, ErrorCode> TransferOnce(bool write,
+                                                 std::string_view key,
+                                                 void* buf, size_t len,
+                                                 bool& retry) {
+        retry = false;
         Lease lease(*this);
         if (!lease.client) return tl::make_unexpected(ErrorCode::RPC_FAIL);
         glide::RdmaRegistration* registration = glide::register_rdma_region(
@@ -317,24 +338,45 @@ class GlideValkeyDriver final : public ValkeyDriver {
                                     0, len, glide::Skip, 0)
                   : glide::rdma_get(lease.client, key_bytes, key.size(), region,
                                     0, len);
+        const ErrorCode failure =
+            write ? ErrorCode::FILE_WRITE_FAIL : ErrorCode::FILE_READ_FAIL;
         tl::expected<size_t, ErrorCode> status = len;
-        if (result->error_message) {
+        bool disconnected = false;
+        // Without a result nothing says whether the region still works, so
+        // the connection is replaced.
+        bool closed = true;
+        if (!result) {
             LOG(ERROR) << "Valkey: "
                        << (write ? "BLOB.RDMA_SET" : "BLOB.RDMA_GET")
-                       << " failed: " << result->error_message;
-            status = tl::make_unexpected(write ? ErrorCode::FILE_WRITE_FAIL
-                                               : ErrorCode::FILE_READ_FAIL);
-        } else if (!write && !result->found) {
-            status = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-        } else if (!write) {
-            status = result->bytes_written;
+                       << " returned no result";
+            status = tl::make_unexpected(failure);
+        } else {
+            if (result->error_message) {
+                LOG(ERROR) << "Valkey: "
+                           << (write ? "BLOB.RDMA_SET" : "BLOB.RDMA_GET")
+                           << " failed: " << result->error_message;
+                status = tl::make_unexpected(failure);
+                disconnected = result->error_type == glide::Disconnect;
+            } else if (!write && !result->found) {
+                status = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+            } else if (!write) {
+                status = result->bytes_written;
+            }
+            closed = result->region_closed;
+            glide::free_rdma_result(result);
         }
-        const bool closed = result->region_closed;
-        glide::free_rdma_result(result);
 
+        // On the tcp provider a closed region keeps parked memory until its
+        // client is closed, so the client goes first.
+        glide::RdmaMemoryHold* hold = glide::free_rdma_region(region);
+        if (closed) {
+            glide::close_client(lease.client);
+            lease.client = nullptr;
+        }
         // The caller may reuse its buffer once this returns, so wait until
         // the server can no longer reach it.
-        if (glide::RdmaMemoryHold* hold = glide::free_rdma_region(region)) {
+        bool released = true;
+        if (hold) {
             const auto deadline =
                 std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(config_.request_timeout_ms);
@@ -342,15 +384,17 @@ class GlideValkeyDriver final : public ValkeyDriver {
                    !glide::rdma_memory_leaked(hold) &&
                    std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (!glide::rdma_memory_released(hold))
+            released = glide::rdma_memory_released(hold);
+            if (!released)
                 LOG(ERROR) << "Valkey: the server may still reach a buffer "
-                              "after a failed transfer";
+                              "after a failed transfer ("
+                           << (glide::rdma_memory_leaked(hold)
+                                   ? "the region failed to close"
+                                   : "not released in time")
+                           << ")";
             glide::free_rdma_memory_hold(hold);
         }
-        if (closed) {
-            glide::close_client(lease.client);
-            lease.client = nullptr;
-        }
+        retry = disconnected && released;
         return status;
     }
 

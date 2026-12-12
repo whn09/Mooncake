@@ -26,8 +26,13 @@ client the module's other integrations use.
   transfers at once. Batches fan out over them, and read completions are
   delivered on the calling thread.
 - A transfer that ends without a server reply makes GLIDE revoke the
-  connection's registrations. The backend waits until the server can no
-  longer reach the caller's buffer, then replaces the connection.
+  connection's registrations. The backend replaces the connection and waits
+  until the server can no longer reach the caller's buffer. A transfer that
+  failed because its connection dropped is then retried once on another
+  connection; GET and SET are both idempotent.
+- GLIDE's symbols are kept out of the dynamic symbol table of the libraries
+  that link it, such as the Python module, so another copy of GLIDE in the
+  same process (for example the Python client) cannot clash with them.
 
 ## Eviction and misses
 
