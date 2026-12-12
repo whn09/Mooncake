@@ -18,9 +18,13 @@ connection. The backend drives these commands through the
 [Valkey GLIDE](https://github.com/valkey-io/valkey-glide) C API, the same
 client the module's other integrations use.
 
-- Each transfer registers its own buffer for its duration, so any host
-  memory works with no staging copy. A value scattered over several slices is
-  gathered into one buffer first, because one command transfers one window.
+- Each connection keeps a staging buffer of `MOONCAKE_VALKEY_STAGING_BYTES`
+  (16 MiB by default) registered for as long as the connection lives. A value
+  that fits is copied through it, so the caller's memory is never registered.
+  A larger value is transferred straight from or into the caller's memory,
+  which is registered for that one transfer. A value scattered over several
+  slices is gathered into one buffer first, because one command transfers one
+  window.
 - GLIDE's sync client blocks for a whole transfer, so the backend opens
   `MOONCAKE_VALKEY_CONNECTIONS` connections and runs up to that many
   transfers at once. Batches fan out over them, and read completions are
@@ -84,6 +88,7 @@ later.
 | `MOONCAKE_VALKEY_RDMA_PROVIDER` | `efa-direct` | `efa-direct` for EFA, or `tcp` for development. |
 | `MOONCAKE_VALKEY_RDMA_INTERFACES` | empty | Comma-separated fabric domains, as `fi_info -p efa` names them, taken round-robin by the connections. Empty lets the provider choose. |
 | `MOONCAKE_VALKEY_REQUEST_TIMEOUT_MS` | 5000 | Bounds connection setup and non-transfer commands. A transfer has no timeout. |
+| `MOONCAKE_VALKEY_STAGING_BYTES` | 16777216 | Registered staging buffer per connection; values up to this size are copied through it. 0 registers every transfer instead. Memory used is this times `MOONCAKE_VALKEY_CONNECTIONS`. |
 
 The module's own configuration (DRAM and NVMe sizes, eviction policy, fabric
 provider) is set on the Valkey server.
@@ -110,17 +115,35 @@ export MOONCAKE_VALKEY_USERNAME=mooncake # an RBAC user, e.g. access string "on 
 export MOONCAKE_VALKEY_PASSWORD=...
 ```
 
-The client needs an EFA interface (`InterfaceType=efa`) in the cluster's VPC.
-In testing, the client was in the cluster's subnet and both used one security
-group that allows all traffic from itself. Without `MOONCAKE_VALKEY_TLS=true`
-the connection times out, because the server never answers a plaintext
-handshake.
+The client needs an EFA interface (`InterfaceType=efa`):
 
-Each transfer registers its buffer, and on one client those registrations
-run at about 2,600 per second in total, whatever the connection count. Small
-objects are bound by that: 1 MiB values reached about 12 Gbps each way with 8
-or with 32 connections, while 64 MiB values reached the client's EFA line
-rate (about 75 Gbps each way).
+- EFA traffic cannot cross Availability Zones or VPCs and is not routable, so
+  the client must be in the cluster's VPC and Availability Zone. In testing
+  the client was also in the cluster's subnet.
+- The security groups must allow all traffic between the client and the
+  cluster; in testing both used one group that allows all traffic from
+  itself.
+- The instance type needs EFA with RDMA read and write. EFA v1 types such as
+  g4dn and g5 cannot open efa-direct, and EFA traffic between P4d/P4de and
+  other instance types is not supported.
+
+Without `MOONCAKE_VALKEY_TLS=true` the connection times out, because the
+server never answers a plaintext handshake.
+
+Measured from an m8i.48xlarge (one 75 Gbps EFA) with `valkey_dfs_bench`, half
+the connections reading and half writing:
+
+| Value | Connections | GET / SET Gbps, per-transfer registration | GET / SET Gbps, staging |
+| --- | --- | --- | --- |
+| 1 MiB | 8 | 12.1 / 9.3 | 51.7 / 16.4 |
+| 1 MiB | 32 | 11.7 / 10.6 | 66.2 / 56.2 |
+| 4 MiB | 32 | 40.8 / 37.5 | 68.4 / 67.6 |
+| 16 MiB | 32 | 60.9 / 57.6 | 74.9 / 75.1 |
+| 64 MiB | 32 | 75.2 / 75.1 | 75.6 / 75.2 |
+
+Registering the caller's memory for every transfer runs at about 2,600
+registrations per second per client, whatever the connection count, which is
+what bounds the per-transfer column at small sizes.
 
 ## Testing
 
@@ -128,7 +151,7 @@ rate (about 75 Gbps each way).
 driver. With `USE_VALKEY` it also has live tests, skipped unless
 `MOONCAKE_VALKEY_ADDRESSES` names a server: round trips of batches, of many
 keys and of 64 and 256 MiB values through freshly allocated buffers, a read
-into a buffer smaller than the value, and, against a cluster, the standalone
-client refusal. For a machine without EFA, start
+into a buffer smaller than the value, values around the staging size from
+unaligned offsets, and, against a cluster, the standalone client refusal. For a machine without EFA, start
 the module with `--largeobj.fabric-provider Emulated` and run the test with
 `MOONCAKE_VALKEY_RDMA_PROVIDER=tcp`.

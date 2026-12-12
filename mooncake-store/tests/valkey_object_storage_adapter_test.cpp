@@ -1,5 +1,6 @@
 #include "storage/distributed/valkey/valkey_object_storage_adapter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -358,6 +359,41 @@ TEST(ValkeyObjectStorageAdapterTest, LiveStandaloneClientRefusesCluster) {
     ::setenv("MOONCAKE_VALKEY_CLUSTER_MODE", "true", 1);
     ASSERT_FALSE(init);
     EXPECT_EQ(init.error(), ErrorCode::INVALID_PARAMS);
+}
+
+// Values just under, at and just over the staging size take the staged and
+// the per-transfer path, from unaligned offsets in the caller's memory.
+TEST(ValkeyObjectStorageAdapterTest, LiveValuesAroundStagingSize) {
+    if (!std::getenv("MOONCAKE_VALKEY_ADDRESSES"))
+        GTEST_SKIP() << "MOONCAKE_VALKEY_ADDRESSES is not set";
+    constexpr size_t kStaging = 1 << 20;
+    const char* saved = std::getenv("MOONCAKE_VALKEY_STAGING_BYTES");
+    const std::string previous = saved ? saved : "";
+    ::setenv("MOONCAKE_VALKEY_STAGING_BYTES", std::to_string(kStaging).c_str(),
+             1);
+    ValkeyObjectStorageAdapter adapter;
+    auto init = adapter.Init();
+    if (saved)
+        ::setenv("MOONCAKE_VALKEY_STAGING_BYTES", previous.c_str(), 1);
+    else
+        ::unsetenv("MOONCAKE_VALKEY_STAGING_BYTES");
+    ASSERT_TRUE(init);
+
+    const std::string key = LiveRunPrefix() + "staging_edge";
+    for (const size_t size : {kStaging - 1, kStaging, kStaging + 1}) {
+        std::vector<char> value(size + 3), out(size + 5, 0);
+        for (size_t j = 0; j < value.size(); ++j)
+            value[j] = static_cast<char>(j * 13 + size);
+        ASSERT_TRUE(adapter.Put(key, {value.data() + 3, size})) << size;
+        auto read = adapter.Get(key, out.data() + 5, size);
+        ASSERT_TRUE(read) << size;
+        ASSERT_EQ(*read, size);
+        EXPECT_TRUE(std::equal(out.begin() + 5, out.end(), value.begin() + 3))
+            << size;
+        // Nothing outside the requested window is written.
+        EXPECT_EQ(std::count(out.begin(), out.begin() + 5, 0), 5) << size;
+    }
+    EXPECT_TRUE(adapter.Delete(key));
 }
 #endif
 
