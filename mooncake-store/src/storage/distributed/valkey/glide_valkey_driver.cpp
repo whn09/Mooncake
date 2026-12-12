@@ -1,6 +1,8 @@
 #include "storage/distributed/valkey/valkey_driver.h"
 
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -144,7 +147,7 @@ class GlideValkeyDriver final : public ValkeyDriver {
     ~GlideValkeyDriver() override {
         for (auto& slot : slots_) {
             CloseSlot(*slot);
-            std::free(slot->staging);
+            FreeStaging(*slot);
         }
     }
 
@@ -250,6 +253,8 @@ class GlideValkeyDriver final : public ValkeyDriver {
     struct Slot {
         const void* client = nullptr;
         char* staging = nullptr;
+        // NUMA node the staging pages were placed on, -1 for no preference.
+        int staging_node = -1;
         glide::RdmaRegion* staging_region = nullptr;
     };
 
@@ -280,22 +285,36 @@ class GlideValkeyDriver final : public ValkeyDriver {
     // Connects the slot and registers its staging buffer. Without a staging
     // region the slot still works, registering every transfer.
     void OpenSlot(Slot& slot) {
-        slot.client = Open(next_index_++);
+        const size_t index = next_index_++;
+        slot.client = Open(index);
         if (!slot.client || config_.staging_bytes == 0) return;
+        // The server writes a GET straight into the staging pages, so they
+        // live on the NIC's NUMA node. A NIC on the other socket halves GET
+        // throughput and, on a p5.48xlarge, made a few reads fail GLIDE's
+        // checksum.
+        const int node =
+            config_.rdma_interfaces.empty()
+                ? -1
+                : NumaNodeOf(
+                      config_.rdma_interfaces[index %
+                                              config_.rdma_interfaces.size()]);
+        if (slot.staging && slot.staging_node != node) FreeStaging(slot);
         if (!slot.staging) {
-            // 2 MiB aligned so transparent huge pages can back it, which
-            // keeps the NIC's page-table cost of every staging region low.
-            constexpr size_t kAlign = 2 << 20;
-            const size_t bytes =
-                (config_.staging_bytes + kAlign - 1) / kAlign * kAlign;
-            void* memory = nullptr;
-            if (::posix_memalign(&memory, kAlign, bytes) != 0) {
-                LOG(WARNING) << "Valkey: allocating a " << bytes
+            void* memory =
+                ::mmap(nullptr, StagingMapBytes(), PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (memory == MAP_FAILED) {
+                LOG(WARNING) << "Valkey: allocating a " << StagingMapBytes()
                              << " byte staging buffer failed";
                 return;
             }
-            ::madvise(memory, bytes, MADV_HUGEPAGE);
+            // Huge pages keep the NIC's page-table cost of every staging
+            // region low. Both calls only advise; nothing is touched yet, so
+            // the pages are placed when registration faults them in.
+            ::madvise(memory, StagingMapBytes(), MADV_HUGEPAGE);
+            if (node >= 0) Prefer(memory, StagingMapBytes(), node);
             slot.staging = static_cast<char*>(memory);
+            slot.staging_node = node;
         }
         glide::RdmaRegistration* registration = glide::register_rdma_region(
             slot.client, reinterpret_cast<uint8_t*>(slot.staging),
@@ -307,6 +326,45 @@ class GlideValkeyDriver final : public ValkeyDriver {
                          << ErrorText(registration ? registration->error_message
                                                    : nullptr);
         glide::free_rdma_registration(registration);
+    }
+
+    // The staging mapping is a whole number of 2 MiB pages.
+    size_t StagingMapBytes() const {
+        constexpr size_t kHugePage = 2 << 20;
+        return (config_.staging_bytes + kHugePage - 1) / kHugePage * kHugePage;
+    }
+
+    void FreeStaging(Slot& slot) {
+        if (slot.staging) ::munmap(slot.staging, StagingMapBytes());
+        slot.staging = nullptr;
+        slot.staging_node = -1;
+    }
+
+    // NUMA node of a fabric interface, given as a device ("rdmap79s0") or as
+    // its libfabric domain ("rdmap79s0-rdm"); -1 when sysfs does not say.
+    static int NumaNodeOf(std::string_view interface) {
+        constexpr std::string_view kSuffix = "-rdm";
+        if (interface.size() > kSuffix.size() &&
+            interface.substr(interface.size() - kSuffix.size()) == kSuffix)
+            interface.remove_suffix(kSuffix.size());
+        std::ifstream file("/sys/class/infiniband/" + std::string(interface) +
+                           "/device/numa_node");
+        int node = -1;
+        if (!(file >> node)) return -1;
+        return node;
+    }
+
+    // Asks the kernel to place the pages of [memory, memory + bytes) on
+    // `node`, falling back to other nodes when it is full. Calls mbind
+    // directly so the Store does not need libnuma.
+    static void Prefer(void* memory, size_t bytes, int node) {
+        constexpr int kMpolPreferred = 1;
+        constexpr size_t kBits = 8 * sizeof(unsigned long);
+        std::vector<unsigned long> mask(node / kBits + 1, 0);
+        mask[node / kBits] = 1UL << (node % kBits);
+        if (::syscall(SYS_mbind, memory, bytes, kMpolPreferred, mask.data(),
+                      mask.size() * kBits + 1, 0) != 0)
+            VLOG(1) << "Valkey: mbind to NUMA node " << node << " failed";
     }
 
     // Waits until the server can no longer reach the memory behind `hold`,
@@ -343,7 +401,10 @@ class GlideValkeyDriver final : public ValkeyDriver {
         // client is closed, so the client goes first.
         if (slot.client) glide::close_client(slot.client);
         slot.client = nullptr;
-        if (!WaitReleased(hold)) slot.staging = nullptr;
+        if (!WaitReleased(hold)) {
+            slot.staging = nullptr;
+            slot.staging_node = -1;
+        }
     }
 
     const void* Open(size_t index) {
@@ -397,10 +458,10 @@ class GlideValkeyDriver final : public ValkeyDriver {
         return client;
     }
 
-    // Runs one transfer, and runs it once more on another connection when it
-    // failed only because its connection dropped. GET and SET are both
-    // idempotent, and the retry starts only once the server can no longer
-    // reach the buffer.
+    // Runs one transfer, and runs it once more when it failed only because
+    // its connection dropped or because the bytes that landed did not match
+    // the server's checksum. GET and SET are both idempotent, and the retry
+    // starts only once the server can no longer reach the buffer.
     tl::expected<size_t, ErrorCode> Transfer(bool write, std::string_view key,
                                              void* buf, size_t len) {
         bool retry = false;
@@ -408,14 +469,15 @@ class GlideValkeyDriver final : public ValkeyDriver {
         if (!retry) return status;
         LOG(WARNING) << "Valkey: retrying "
                      << (write ? "BLOB.RDMA_SET" : "BLOB.RDMA_GET")
-                     << " after a dropped connection";
+                     << " after a dropped connection or a read that failed "
+                        "its checksum";
         return TransferOnce(write, key, buf, len, retry);
     }
 
     // Copies a value that fits through the slot's staging region, and
     // registers the caller's buffer for this one transfer otherwise. Sets
-    // `retry` when the transfer failed on a dropped connection and the
-    // server can no longer reach the caller's buffer.
+    // `retry` when the transfer failed on a dropped connection or a checksum
+    // mismatch and the server can no longer reach the caller's buffer.
     tl::expected<size_t, ErrorCode> TransferOnce(bool write,
                                                  std::string_view key,
                                                  void* buf, size_t len,
@@ -452,6 +514,7 @@ class GlideValkeyDriver final : public ValkeyDriver {
             write ? ErrorCode::FILE_WRITE_FAIL : ErrorCode::FILE_READ_FAIL;
         tl::expected<size_t, ErrorCode> status = len;
         bool disconnected = false;
+        bool mismatched = false;
         // Without a result nothing says whether the region still works, so
         // the connection is replaced.
         bool closed = true;
@@ -467,6 +530,9 @@ class GlideValkeyDriver final : public ValkeyDriver {
                            << " failed: " << result->error_message;
                 status = tl::make_unexpected(failure);
                 disconnected = result->error_type == glide::Disconnect;
+                mismatched = !write && std::string_view(result->error_message)
+                                               .find("checksum mismatch") !=
+                                           std::string_view::npos;
             } else if (!write && !result->found) {
                 status = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
             } else if (!write) {
@@ -486,7 +552,7 @@ class GlideValkeyDriver final : public ValkeyDriver {
             staged ? nullptr : glide::free_rdma_region(region);
         if (closed) CloseSlot(slot);
         const bool released = WaitReleased(hold);
-        retry = disconnected && released;
+        retry = (disconnected || mismatched) && released;
         return status;
     }
 

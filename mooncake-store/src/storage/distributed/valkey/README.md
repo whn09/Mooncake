@@ -25,6 +25,10 @@ client the module's other integrations use.
   which is registered for that one transfer. A value scattered over several
   slices is gathered into one buffer first, because one command transfers one
   window.
+- The staging buffer sits on the NUMA node of the connection's
+  `MOONCAKE_VALKEY_RDMA_INTERFACES` entry. On a p5.48xlarge, staging on the
+  other socket from its NIC halved GET throughput and made a few reads in
+  100,000 fail GLIDE's checksum.
 - GLIDE's sync client blocks for a whole transfer, so the backend opens
   `MOONCAKE_VALKEY_CONNECTIONS` connections and runs up to that many
   transfers at once. Batches fan out over them, and read completions are
@@ -32,8 +36,9 @@ client the module's other integrations use.
 - A transfer that ends without a server reply makes GLIDE revoke the
   connection's registrations. The backend replaces the connection and waits
   until the server can no longer reach the caller's buffer. A transfer that
-  failed because its connection dropped is then retried once on another
-  connection; GET and SET are both idempotent.
+  failed because its connection dropped, or a read whose bytes did not match
+  the server's checksum, is then retried once; GET and SET are both
+  idempotent.
 - GLIDE's symbols are kept out of the dynamic symbol table of the libraries
   that link it, such as the Python module, so another copy of GLIDE in the
   same process (for example the Python client) cannot clash with them.
